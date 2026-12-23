@@ -1,0 +1,8 @@
+#!/bin/sh
+# Only used by the agy login subprocess. Do not log, parse or rewrite OAuth parameters.
+[ "$#" -eq 1 ] || exit 64
+case "$1" in
+    https://accounts.google.com/*|https://antigravity.google/*)
+        exec /usr/bin/open -a /Applications/Safari.app "$1" ;;
+    *) exit 64 ;;
+esac
