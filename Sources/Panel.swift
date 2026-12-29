@@ -1,5 +1,119 @@
 import SwiftUI
 
+// One material for the whole popover. The moving pages never own a backdrop.
+private struct WindowFrost: NSViewRepresentable {
+    var strength: CGFloat
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .popover
+        view.blendingMode = .behindWindow
+        view.state = .active
+        return view
+    }
+    func updateNSView(_ view: NSVisualEffectView, context: Context) {
+        view.alphaValue = strength
+    }
+}
+
+// Resizing a SwiftUI gradient fill and stroke re-rasterizes the popover at
+// every size. Keep both gradients on the compositor and only resize the rim.
+private struct FrostWash: NSViewRepresentable {
+    let dark: Bool
+    final class WashView: NSView {
+        private let tint = CAGradientLayer()
+        private let edge = CAGradientLayer()
+        private let rim = CAShapeLayer()
+        private var dark: Bool?
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point:NSPoint) -> NSView? { nil }
+        override init(frame:NSRect) {
+            super.init(frame:frame)
+            wantsLayer=true
+            for gradient in [tint,edge] {
+                gradient.startPoint = .zero
+                gradient.endPoint = CGPoint(x:1,y:1)
+                layer?.addSublayer(gradient)
+            }
+            tint.locations=[0,0.44,1]
+            tint.cornerRadius=20
+            tint.cornerCurve = .continuous
+            tint.masksToBounds=true
+            rim.lineWidth=0.75
+            rim.fillColor=nil
+            rim.strokeColor=NSColor.white.cgColor
+            edge.mask=rim
+        }
+        required init?(coder:NSCoder) { nil }
+        func update(_ isDark:Bool) {
+            guard dark != isDark else { return }
+            dark=isDark
+            let base = isDark ? NSColor(white:0.12,alpha:1) :
+                NSColor(srgbRed:0.925,green:0.925,blue:0.94,alpha:1)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            tint.colors=(isDark ? [0.46,0.36,0.50] : [0.64,0.52,0.74]).map { base.withAlphaComponent($0).cgColor }
+            edge.colors=(isDark ? [0.20,0,0.10] : [0.66,0,0.46]).map { NSColor.white.withAlphaComponent($0).cgColor }
+            CATransaction.commit()
+        }
+        override func layout() {
+            super.layout()
+            guard bounds != tint.frame else {return}
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            tint.frame=bounds
+            edge.frame=bounds
+            rim.frame=edge.bounds
+            rim.contentsScale=window?.backingScaleFactor ?? 2
+            let inset=rim.lineWidth/2
+            rim.path=CGPath(roundedRect:rim.bounds.insetBy(dx:inset,dy:inset),
+                            cornerWidth:20-inset,cornerHeight:20-inset,transform:nil)
+            CATransaction.commit()
+        }
+    }
+    func makeNSView(context:Context) -> WashView { WashView(frame:.zero) }
+    func updateNSView(_ view:WashView,context:Context) { view.update(dark) }
+}
+
+struct OrbitBackdrop: View {
+    @Environment(\.accessibilityReduceTransparency) private var opaque
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        SwiftUI.Group {
+            if opaque {
+                scheme == .dark ? Color(white:0.12) : Color(red:0.965,green:0.971,blue:0.982)
+            } else {
+                #if compiler(>=6.2)
+                if #available(macOS 26.0, *) {
+                    WindowFrost(strength:0.86)
+                        .overlay {
+                            Color.clear.glassEffect(.clear, in:RoundedRectangle(cornerRadius:20,style:.continuous))
+                        }
+                        .overlay { FrostWash(dark:scheme == .dark) }
+                } else {
+                    WindowFrost(strength:1)
+                }
+                #else
+                WindowFrost(strength:1)
+                #endif
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+// Keep text and meters on a quiet surface without a separate lens per card.
+struct OrbitTile: View {
+    @Environment(\.accessibilityReduceTransparency) private var opaque
+    @Environment(\.colorScheme) private var scheme
+    let radius: CGFloat
+    var body: some View {
+        RoundedRectangle(cornerRadius:radius,style:.continuous)
+            .fill(opaque ? Color(nsColor:.controlBackgroundColor) :
+                  (scheme == .dark ? Color.white.opacity(0.085) : Color.white.opacity(0.72)))
+    }
+}
+
 private let accent = Color(nsColor:NSColor(name:nil) { appearance in
     appearance.bestMatch(from:[.darkAqua,.aqua]) == .darkAqua
         ? NSColor(srgbRed:0.40,green:0.64,blue:1,alpha:1)
@@ -106,6 +220,84 @@ private struct TabRetreat: AnimatableModifier {
     }
 }
 
+// The window follows its own timing curve. Section fades use elapsed time,
+// so an early burst of window motion doesn't also rush the text into view.
+enum PanelMotion {
+    static func duration(expanding:Bool) -> Double { expanding ? 0.48 : 0.36 }
+
+    // Cubic Bezier (.22,1,.36,1) on open, (.4,0,.2,1) on close.
+    // Solve x(u) for time before evaluating y(u); both x curves are monotone.
+    static func travel(phase:CGFloat, expanding:Bool) -> CGFloat {
+        if phase <= 0 {return 0}
+        if phase >= 1 {return 1}
+        let x = expanding ? phase : 1-phase
+        let a:CGFloat = expanding ? 0.22 : 0.4
+        let b:CGFloat = expanding ? 0.36 : 0.2
+        var low:CGFloat=0, high:CGFloat=1
+        for _ in 0..<18 {
+            let u=(low+high)/2, v=1-u
+            if 3*u*v*(a*v+b*u)+u*u*u < x {low=u} else {high=u}
+        }
+        let u=(low+high)/2, v=1-u
+        return expanding ? 1-v*v*v : 1-u*u*(3-2*u)
+    }
+
+    static func visibility(phase:CGFloat, expanding:Bool, usage:Bool, slot:Int) -> CGFloat {
+        let entering = usage == expanding
+        let seconds = (expanding ? phase : 1-phase) * duration(expanding:expanding)
+        let delay = CGFloat(entering ? slot : 3-slot) * (expanding ? 0.040 : 0.035)
+        let span:CGFloat = entering ? (expanding ? 0.34 : 0.25) : 0.14
+        let t = min(1,max(0,(seconds-delay)/span))
+        if !entering {return 1-t*t*(3-2*t)}
+        return expanding ? t*(2-t) : t*t*(3-2*t)
+    }
+}
+
+final class UsageTransition:ObservableObject {
+    var moving=false
+    var expanding=true
+    @Published var phase:CGFloat=0
+}
+
+private struct PagePresentation:EnvironmentKey {
+    static let defaultValue:(UsageTransition,Bool)?=nil
+}
+private extension EnvironmentValues {
+    var presentationWave:(UsageTransition,Bool)? {
+        get { self[PagePresentation.self] }
+        set { self[PagePresentation.self] = newValue }
+    }
+}
+
+struct PageWave:ViewModifier {
+    let gate:UsageTransition
+    let usage:Bool
+    func body(content:Content) -> some View {
+        content.environment(\.presentationWave,(gate,usage))
+    }
+}
+
+// Only these lightweight wrappers subscribe to time. No layout changes,
+// delayed tasks or independent animation clocks during a window resize.
+private struct SectionPhase:ViewModifier {
+    @ObservedObject var gate:UsageTransition
+    let usage:Bool
+    let slot:Int
+    func body(content:Content) -> some View {
+        let value=PanelMotion.visibility(phase:gate.phase, expanding:gate.expanding, usage:usage, slot:slot)
+        content.opacity(Double(value)).offset(y:(1-value)*(slot==0 ? 8:12))
+    }
+}
+private struct SectionReveal:ViewModifier {
+    let slot:Int
+    @Environment(\.presentationWave) private var wave
+    func body(content:Content) -> some View {
+        if let (gate,usage)=wave {
+            content.modifier(SectionPhase(gate:gate,usage:usage,slot:slot))
+        } else { content }
+    }
+}
+
 // Keep opacity and translation on the same interpolated progress, even on interruption.
 private struct WaveEntry: AnimatableModifier {
     var animatableData: CGFloat
@@ -120,11 +312,12 @@ private struct WaveEntry: AnimatableModifier {
     }
 }
 
-private extension View {
+extension View {
     func enter(_ ready: Bool, row: Int) -> some View {
         let slot = min(row,3)
         return modifier(WaveEntry(animatableData:ready ? 1 : 0,slot:slot))
             .animation(ready ? Motion.entrance.delay(Motion.delay(slot)) : nil,value:ready)
+            .modifier(SectionReveal(slot:slot))
     }
 }
 
@@ -511,53 +704,22 @@ struct OrbitLoader: View {
 
 }
 
-private struct RefreshVeil: ViewModifier {
-    let refreshing: Bool
+private struct RefreshMark: View {
     @Environment(\.accessibilityReduceMotion) private var reduced
-    @Environment(\.accessibilityReduceTransparency) private var solid
-    @Environment(\.colorScheme) private var scheme
-    private struct Cycle {
-        let start = ProcessInfo.processInfo.systemUptime
-        let rotation = OrbitRotation()
-    }
-    @State private var started: Cycle?
+    @State private var start = ProcessInfo.processInfo.systemUptime
+    @State private var rotation = OrbitRotation()
 
-    func body(content: Content) -> some View {
-        let visible = started != nil && refreshing
-        let surface = scheme == .dark ? Color(white:0.12) : Color(red:0.965,green:0.971,blue:0.982)
-        content
-            .blur(radius:visible && !solid ? 7 : 0)
-            .allowsHitTesting(!visible)
-            .accessibilityHidden(visible)
-            .overlay {
-                if let started, refreshing {
-                    ZStack {
-                        surface.opacity(solid ? 1 : 0.66)
-                        VStack(spacing:scheme == .dark ? 19 : 12) {
-                            TimelineView(.animation(paused:reduced)) { _ in
-                                let seconds = ProcessInfo.processInfo.systemUptime - started.start
-                                let angle = started.rotation.degrees(at:seconds)
-                                OrbitLoader(degrees:angle,stationary:reduced)
-                            }
-                            .frame(width:66,height:66)
-                            .background {
-                                if scheme == .dark {
-                                    Circle().fill(Color(white:0.94)).padding(-7)
-                                }
-                            }
-                            Text("正在刷新额度…").font(.system(size:13,weight:.medium)).foregroundStyle(.secondary)
-                        }
-                    }
-                    .accessibilityElement(children:.ignore).accessibilityLabel("正在刷新额度")
-                    .transition(.opacity)
-                }
+    var body: some View {
+        TimelineView(.animation(minimumInterval:1.0/30, paused:reduced)) { _ in
+            let elapsed = ProcessInfo.processInfo.systemUptime - start
+            accent.mask {
+                OrbitLoader(degrees:rotation.degrees(at:elapsed / 1.6), stationary:reduced)
             }
-            .animation(Motion.fade,value:visible)
-            .task(id:refreshing) {
-                guard refreshing else { started = nil; return }
-                do { try await Task.sleep(for:.milliseconds(130)) } catch { return }
-                if !Task.isCancelled { started = Cycle() }
-            }
+        }
+        .frame(width:21,height:21)
+        .frame(width:28,height:28)
+        .accessibilityElement(children:.ignore).accessibilityLabel("正在刷新额度")
+        .help("正在刷新额度")
     }
 }
 
@@ -594,19 +756,20 @@ struct Panel: View {
             .animation(reduced ? Motion.fade : Motion.page,value:store.page)
         }
         .frame(width:386,height:522)
-        .background(scheme == .dark ? Color(white:0.12) : Color(red:0.965,green:0.971,blue:0.982))
         .tint(accent)
     }
     private var refreshing: Bool {
-        store.panelOpen && store.activeBusy && (store.group != .antigravity || store.phase == .idle || store.phase == .verifying)
+        (store.panelOpen || snapshot) && store.activeBusy && (store.group != .antigravity || (store.phase == .idle && store.switching == nil) || store.phase == .verifying)
     }
     @ViewBuilder private var detail: some View {
         if store.page == "prefs" { preferences }
+        else if store.page == "cli" {
+            CLIUpdates(store:store)
+        }
         else if store.page == "confirm" { signOutConfirmation }
         else {
             historyPage(store.page)
                 .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
-                .modifier(RefreshVeil(refreshing:refreshing))
         }
     }
     private func tool(_ icon: String, _ help: String, _ action: @escaping () -> Void) -> some View {
@@ -625,8 +788,8 @@ struct Panel: View {
                     .accessibilityHidden(true)
                 Text("Orbit Quota").font(.system(size:18,weight:.semibold))
             } else {
-                tool("chevron.left","返回") { store.page = "home"; editing = false; confirming = false; store.notice = nil }
-                Text(store.page == "prefs" ? "设置" : store.page == "confirm" ? "重新登录" : "额度历史").font(.system(size:16,weight:.semibold))
+                tool("chevron.left","返回") { store.page = store.page == "cli" ? "prefs":"home"; editing = false; confirming = false; store.notice = nil }
+                Text(store.page == "cli" ? "CLI 更新" : store.page == "prefs" ? "设置" : store.page == "confirm" ? "重新登录" : "额度历史").font(.system(size:16,weight:.semibold))
             }
             Spacer()
             ZStack {
@@ -635,30 +798,29 @@ struct Panel: View {
                         Button("取消等待") { store.cancelLogin() }.controlSize(.small)
                     } else {
                         Button { store.switchAccount() } label: {
-                            Text("切换账号")
+                            Text("桌面端登录")
                                 .font(.system(size:12,weight:.medium))
                         }.buttonStyle(.bordered).controlSize(.small)
                             .disabled(store.busy || store.accounts.isEmpty)
-                            .help("用 Safari 打开 Google 官方登录并手动选择账号。会影响共用 CLI 登录的客户端。")
+                            .help("切换桌面端共享登录，验证后会重新打开已运行的 Antigravity。")
                     }
                 }
             }.animation(Motion.fade,value:store.group)
+            if store.page == "home" {
+                tool("chart.bar.xaxis","用量统计 · 请求、成本和 Token") { store.showUsage?() }
+            }
             ZStack {
-                if store.activeBusy && (!refreshing || store.page == "prefs") { ProgressView().controlSize(.small).frame(width:28,height:28) }
-                else if store.group == .grok && store.page == "home" {
-                    tool("arrow.clockwise","通过 Grok Build CLI 刷新周额度") { store.refreshGrok() }
-                        .disabled(!store.canReadGrok).opacity(store.canReadGrok ? 1 : 0.4)
-                }
-                else if store.group == .codex && store.page != "confirm" {
-                    tool("arrow.clockwise","刷新 Codex 订阅额度") { store.refreshCodex() }
-                        .disabled(!store.canReadCodex).opacity(store.canReadCodex ? 1 : 0.4)
-                }
-                else if store.page != "confirm" && store.group == .antigravity {
-                    tool("arrow.clockwise","只刷新当前登录账号") { store.refresh() }
-                        .disabled(!store.canRefresh).opacity(store.canRefresh ? 1 : 0.4)
+                if store.page == "cli" { EmptyView() }
+                else if refreshing { RefreshMark().transition(.opacity) }
+                else if store.activeBusy { Color.clear.frame(width:28,height:28) }
+                else if store.page != "confirm" {
+                    tool("arrow.clockwise","刷新全部账号 · Antigravity、ChatGPT 和 Grok") { store.refreshAll() }
+                        .disabled(!store.canRefreshAll).opacity(store.canRefreshAll ? 1 : 0.4)
                 }
             }.animation(Motion.feedback,value:store.activeBusy)
-            if store.page != "prefs" && store.page != "confirm" {
+            if store.page == "prefs" {
+                Button("CLI 更新"){ store.page="cli" }.controlSize(.small)
+            } else if store.page != "cli" && store.page != "confirm" {
                 tool("gearshape","设置") { store.page = "prefs" }.disabled(store.phase != .idle)
             }
         }.padding(.horizontal,16).frame(height:55)
@@ -702,7 +864,6 @@ struct Panel: View {
             }
             .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.top)
             .animation(reduced ? Motion.fade : .linear(duration:Motion.retreat),value:store.group)
-            .modifier(RefreshVeil(refreshing:refreshing))
             .onAppear { presentedProduct = store.group }
             .task(id:store.group) {
                 // Delay only the incoming wave. Reversing or leaving cancels this handoff.
@@ -723,7 +884,8 @@ struct Panel: View {
                 if store.phase == .browser {
                     Image(systemName:"safari"); Text("请在 Safari 中选择 Google 账号，授权后自动刷新")
                 } else if store.phase == .signingOut { Text("正在退出当前 CLI 登录…") }
-                else if store.busy { Image(systemName:"arrow.triangle.2.circlepath"); Text("正在核对登录邮箱和额度…") }
+                else if let target = store.switching { Text("正在核对 T3 · " + alias(target)) }
+                else if store.phase == .verifying { Text("正在核对登录邮箱…") }
                 else if let warning = store.warning {
                     Image(systemName:"exclamationmark.circle.fill").foregroundStyle(.orange)
                     Text(warning).lineLimit(1).minimumScaleFactor(0.8).help(warning)
@@ -731,18 +893,37 @@ struct Panel: View {
                     Image(systemName:"checkmark.circle.fill").foregroundStyle(mint)
                     Text(message)
                 } else if store.accounts.isEmpty { Text("请先在设置中添加关注邮箱") }
-                else if store.current == nil { Text("点右上角刷新，核对当前登录账号") }
+                else if store.current == nil && !store.busy { Text("点右上角刷新，核对当前登录账号") }
                 else { Text("剩余额度") }
                 Spacer(minLength:0)
                 if !store.busy && store.offerRelogin {
                     Button("重新登录…") { store.page = "confirm" }.buttonStyle(.link).fixedSize()
-                } else if !store.busy && store.current != nil && store.warning == nil {
-                    Text("点账号查看 30 天记录")
+                } else if store.phase == .idle && store.switching == nil && store.current != nil && store.warning == nil {
+                    Text("点卡片查看历史")
                 }
             }.font(.system(size:11.5)).foregroundStyle(.secondary).frame(height:16).enter(ready,row:0)
             ForEach(Array(store.ordered.enumerated()),id:\.element) { row,email in
-                Button { store.page = email } label: { card(email,ready,row+1) }
-                    .buttonStyle(PanelButton(card:true)).disabled(store.phase != .idle).help("查看 \(email) 的额度历史")
+                ZStack(alignment:.topTrailing) {
+                    Button { store.page = email } label: { card(email,ready,row+1) }
+                        .buttonStyle(PanelButton(card:true)).help("查看额度历史")
+                    let available = store.current == email || store.linked.contains(email)
+                    if available && store.t3Email == email {
+                        Label("T3 使用中",systemImage:"checkmark.circle.fill")
+                            .font(.system(size:11,weight:.medium)).foregroundStyle(mint)
+                            .padding(.top,12).padding(.trailing,14).allowsHitTesting(false)
+                    } else if !available || Monitor.syncInstalled {
+                        Button(available ? "切到 T3" : "连接账号") {
+                            if available { store.useT3(email) } else { store.linkProfile(email) }
+                        }.buttonStyle(.bordered).controlSize(.small)
+                            .help(available ? "让 T3 Code 的新任务使用此账号，不切换桌面端" : "在 Safari 中独立授权 " + email)
+                            .disabled(store.busy)
+                            .padding(.top,8).padding(.trailing,12)
+                    }
+                }
+                // The card and its independent T3 action share one transform and opacity.
+                .compositingGroup()
+                .enter(ready,row:row+1)
+                .disabled(store.phase != .idle)
             }
             if store.accounts.count < 3 {
                 Button { store.page = "prefs"; beginEdit() } label: {
@@ -754,44 +935,26 @@ struct Panel: View {
     private func subscriptions(_ ready: Bool) -> some View {
         let codex = store.group == .codex
         let sample = store.selectedSample
-        let plan = sample?.plan?.capitalized ?? ""
+        let dual = codex && store.hasPlus
         return VStack(alignment:.leading,spacing:8) {
-            HStack(spacing:6) {
-                if let warning = store.activeWarning {
+            HStack(spacing:5) {
+                if !dual, let warning = store.activeWarning {
                     Image(systemName:"exclamationmark.circle.fill").foregroundStyle(.orange)
                     Text(warning).lineLimit(1).minimumScaleFactor(0.8).help(warning)
-                } else if codex {
-                    Text(store.codexBusy ? "正在向 Codex 查询…" : "ChatGPT 订阅")
                 } else {
-                    Text(store.grokBusy ? "正在查询 Grok 周额度…" : "Grok Build CLI")
+                    Text("剩余额度")
+                    Spacer(minLength:0)
+                    if sample != nil || (dual && store.plusSample != nil) { Text("点卡片查看历史") }
                 }
-                Spacer(minLength:0)
-                if let sample {
-                    Text("记录于 " + updated(sample.date,at:store.now)).monospacedDigit().fixedSize()
-                }
-            }.font(.system(size:11.5)).foregroundStyle(.secondary).frame(height:16).enter(ready,row:0)
-            VStack(alignment:.leading,spacing:7) {
-                HStack(spacing:6) {
-                    Text(codex ? "Codex" : "Grok Bot").font(.system(size:15,weight:.semibold))
-                    if !plan.isEmpty {
-                        Text((codex ? "ChatGPT " : "Grok ") + plan).font(.system(size:11,weight:.medium)).foregroundStyle(mint)
-                    }
-                    Spacer()
-                    Button { if let sample { store.page = sample.email } } label: {
-                        Label("历史",systemImage:"clock.arrow.circlepath")
-                    }.buttonStyle(PanelButton()).foregroundStyle(accent).font(.system(size:12)).disabled(sample == nil).opacity(sample == nil ? 0.45 : 1)
-                }.frame(height:18)
-                Text(sample?.displayAccount ?? (codex ? "读取本机 Codex 登录" : "读取本机 Grok 登录"))
-                    .lineLimit(1).truncationMode(.middle).font(.system(size:11.5)).foregroundStyle(.secondary)
-                if let short = sample?.value(store.group,.short), !short.expired(store.now) {
-                    meter(short,.short,ready,1)
-                }
-                meter(sample?.value(store.group,.long),.long,ready,1,missing:sample == nil ? "暂无记录" : "官方未返回")
-            }.padding(.horizontal,14).frame(maxWidth:.infinity,alignment:.leading).frame(height:118)
-                .background(RoundedRectangle(cornerRadius:14).fill(scheme == .dark ? Color.white.opacity(0.06) : .white))
-                .overlay(RoundedRectangle(cornerRadius:14).stroke(Color.primary.opacity(0.08)))
-                .enter(ready,row:1)
-            if codex {
+            }.font(.system(size:11.5)).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.leading).frame(height:16).enter(ready,row:0)
+            subscriptionCard(sample,ready,plus:false)
+            if dual {
+                subscriptionCard(store.plusSample,ready,plus:true)
+                VStack(spacing:8) {
+                    subscriptionDetails(sample,store.codexWarning,"主账号")
+                    subscriptionDetails(store.plusSample,store.plusWarning,"第二账号")
+                }.padding(.horizontal,14).padding(.top,5).enter(ready,row:3)
+            } else if codex {
                 VStack(alignment:.leading,spacing:12) {
                     detailLine("可用额度重置次数",sample?.resetCount.map { "\($0) 次" } ?? "—")
                     detailLine("额外点数",sample?.balance ?? "—")
@@ -804,6 +967,39 @@ struct Panel: View {
                 }.padding(14).enter(ready,row:2)
             } else { grokSummary.enter(ready,row:2) }
         }
+    }
+    private func subscriptionDetails(_ sample:Sample?,_ warning:String?,_ name:String) -> some View {
+        HStack {
+            Text(name).fontWeight(.medium)
+            if let warning {
+                Text(sample == nil ? warning : "上次记录 · " + warning)
+                    .foregroundStyle(.orange).lineLimit(1).help(warning)
+                Spacer(minLength:0)
+            } else {
+                Spacer()
+                Text("可用重置 " + (sample?.resetCount.map { "\($0) 次" } ?? "—"))
+                Spacer()
+                Text("额外点数 " + (sample?.balance ?? "—"))
+            }
+        }.font(.system(size:11.5)).foregroundStyle(.secondary).monospacedDigit()
+    }
+    private func subscriptionCard(_ sample:Sample?, _ ready:Bool, plus:Bool) -> some View {
+        let codex = store.group == .codex
+        let plan = sample?.plan?.capitalized ?? ""
+        let product = codex ? "ChatGPT" : "Grok"
+        let tag = plan.isEmpty ? (codex ? "Codex" : "Grok Bot") :
+            (plan.hasPrefix(product) ? plan : product + " " + plan)
+        let warning = plus ? store.plusWarning : store.activeWarning
+        let role = codex && store.hasPlus ? (plus ? "第二账号" : "主账号") : (codex ? "Codex" : "Grok Build CLI")
+        return Button { if let sample { store.page = sample.email } } label: {
+            accountCard(sample, title:sample.map { alias($0.displayAccount) } ?? role,
+                        tag:tag, account:sample?.displayAccount ?? (plus ? "等待 Plus 授权" : codex ? "读取本机 Codex 登录" : "读取本机 Grok 登录"),
+                        active:sample != nil && warning == nil, highlighted:false,
+                        badge:warning != nil ? (sample == nil ? "读取失败" : "上次记录") : role,
+                        ready:ready,row:plus ? 2:1)
+        }.buttonStyle(PanelButton(card:true)).disabled(sample == nil)
+            .help(sample == nil ? "暂无历史记录" : "查看额度历史")
+            .enter(ready,row:plus ? 2:1)
     }
     private var grokSummary: some View {
         VStack(alignment:.leading,spacing:12) {
@@ -830,24 +1026,36 @@ struct Panel: View {
     private func card(_ email: String, _ ready: Bool, _ row: Int) -> some View {
         let active = store.current == email
         let s = store.history[email]?.first
-        let tag = active ? "当前账号" : (s == nil ? "待采集" : "上次记录")
+        let tag = active ? "桌面端" : store.failedProfiles.contains(email) ? "更新失败" : store.linked.contains(email) ? "已连接" : (s == nil ? "待连接" : "上次记录")
+        return accountCard(s,title:alias(email),tag:tag,account:email,active:active,
+                           highlighted:(store.t3Email ?? store.current) == email,
+                           badge:nil,ready:ready,row:row)
+    }
+    private func accountCard(_ s:Sample?,title:String,tag:String,account:String,
+                             active:Bool,highlighted:Bool,badge:String?,ready:Bool,row:Int) -> some View {
         return VStack(alignment:.leading,spacing:7) {
             HStack(spacing:6) {
                 Circle().fill(active ? mint : Color.secondary.opacity(0.42)).frame(width:7,height:7)
-                Text(alias(email)).font(.system(size:15,weight:.semibold)).lineLimit(1)
-                Text(tag).font(.system(size:10.5,weight:.medium)).foregroundStyle(active ? mint : Color.secondary)
+                Text(title).font(.system(size:15,weight:.semibold)).lineLimit(1)
+                Text(tag).lineLimit(1).layoutPriority(1).font(.system(size:10.5,weight:.medium)).foregroundStyle(active ? mint : Color.secondary)
                 Spacer()
-                if let s { Text(updated(s.date,at:store.now)).monospacedDigit().font(.system(size:11)).foregroundStyle(.secondary) }
-                Image(systemName:"chevron.right").font(.system(size:10,weight:.semibold)).foregroundStyle(.tertiary)
+                if let badge {
+                    Text(badge).font(.system(size:11,weight:.medium))
+                        .foregroundStyle(active ? Color.secondary : Color.orange).lineLimit(1).fixedSize()
+                } else { Color.clear.frame(width:92,height:1) }
             }
-            Text(email).font(.system(size:11.5)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-            meter(s?.value(store.group,.short),.short,ready,row,missing:s == nil ? "待采集" : "官方未返回")
+            HStack {
+                Text(account).lineLimit(1).truncationMode(.middle)
+                Spacer()
+                if let s { Text(updated(s.date,at:store.now)).monospacedDigit() }
+                Image(systemName:"chevron.right").font(.system(size:10))
+            }.font(.system(size:11.5)).foregroundStyle(.secondary)
+            meter(s?.value(store.group,.short),.short,ready,row,missing:s == nil ? "待采集" : (store.group == .grok ? "仅提供周额度" : "官方未返回"))
             meter(s?.value(store.group,.long),.long,ready,row,missing:s == nil ? "待采集" : "官方未返回")
         }.padding(.horizontal,14).frame(maxWidth:.infinity,alignment:.leading).frame(height:118)
-            .background(RoundedRectangle(cornerRadius:14).fill(scheme == .dark ? Color.white.opacity(0.06) : .white))
-            .overlay(RoundedRectangle(cornerRadius:14).stroke(active ? accent.opacity(0.65) : Color.primary.opacity(0.08),lineWidth:active ? 1.4 : 1))
+            .background { OrbitTile(radius:14) }
+            .overlay(RoundedRectangle(cornerRadius:14).stroke(highlighted ? accent.opacity(0.65) : Color.primary.opacity(0.08),lineWidth:highlighted ? 1.4 : 1))
             .contentShape(Rectangle())
-            .enter(ready,row:row)
     }
     private func quotaBar(_ value: Double?, _ color: Color, _ ready: Bool, _ row: Int) -> some View {
         GeometryReader { geo in
@@ -973,7 +1181,7 @@ struct Panel: View {
                 } else {
                     Button("清除额度历史…") { confirming = true }.disabled(store.busy)
                     Spacer()
-                    Text("Orbit Quota 1.6.17").foregroundStyle(.tertiary).font(.caption)
+                    Text("Orbit Quota " + (Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "")).foregroundStyle(.tertiary).font(.caption)
                 }
             }.animation(Motion.fade,value:confirming)
             Divider()

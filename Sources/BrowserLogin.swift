@@ -36,7 +36,7 @@ enum SafariRoute {
         if let child = process, child.isRunning { child.terminate() }
     }
 
-    func perform(_ action: Action) async throws {
+    func perform(_ action: Action, home:URL? = nil) async throws {
         try Task.checkCancellation()
         guard process == nil else { throw Failure.rejected }
         let child = Process()
@@ -47,7 +47,8 @@ enum SafariRoute {
         guard let safariDirectory else { throw Failure.noSafari }
         let env = try SafariRoute.environment(directory:safariDirectory, base:ProcessInfo.processInfo.environment)
         if action == .login { child.environment = env }
-        child.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
+        if let home { child.environment = env.merging(["HOME":home.path]) { _,new in new } }
+        child.currentDirectoryURL = home ?? FileManager.default.homeDirectoryForCurrentUser
         child.standardInput = FileHandle.nullDevice
         child.standardOutput = FileHandle.nullDevice
         child.standardError = FileHandle.nullDevice

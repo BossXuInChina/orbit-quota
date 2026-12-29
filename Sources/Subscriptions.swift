@@ -4,6 +4,7 @@ enum SubscriptionError: String, Error {
     case missing = "未找到 Codex CLI"
     case signIn = "请先在 Codex 中使用 ChatGPT 登录"
     case unavailable = "暂时未能获取 Codex 额度，请稍后刷新"
+    case wrongPlan = "请在 Codex Plus 登录 Plus 账号"
     case changed = "查询期间账号或套餐有变，已丢弃结果"
     case format = "未返回支持的额度窗口"
     case timeout = "Codex 查询超时，未更新记录"
@@ -12,6 +13,7 @@ enum SubscriptionError: String, Error {
 extension Sample {
     var displayAccount: String {
         if email.hasPrefix("grok-cli:") { return String(email.dropFirst("grok-cli:".count)) }
+        if email.hasPrefix("codex-plus:") { return String(email.dropFirst("codex-plus:".count)) }
         return email.hasPrefix("codex:") ? String(email.dropFirst(6)) : email
     }
 
@@ -28,8 +30,9 @@ enum CodexProbe {
             plan = a["planType"] as? String ?? ""
         }
     }
-    static func parse(_ reply: [String:Any], before: Identity, after: Identity, date:Date) throws -> Sample {
+    static func parse(_ reply: [String:Any], before: Identity, after: Identity, date:Date, plus:Bool = false) throws -> Sample {
         guard before == after else { throw SubscriptionError.changed }
+        if plus && before.plan.lowercased() != "plus" { throw SubscriptionError.wrongPlan }
         let families = reply["rateLimitsByLimitId"] as? [String:Any]
         guard let limits = (families?["codex"] ?? reply["rateLimits"]) as? [String:Any],
               (limits["limitId"] as? String ?? "codex") == "codex" else { throw SubscriptionError.format }
@@ -51,7 +54,7 @@ enum CodexProbe {
         guard !items.isEmpty else { throw SubscriptionError.format }
         let resets = reply["rateLimitResetCredits"] as? [String:Any]
         let credits = limits["credits"] as? [String:Any]
-        var sample = Sample(email:"codex:"+before.email,date:date,readings:items)
+        var sample = Sample(email:(plus ? "codex-plus:" : "codex:")+before.email,date:date,readings:items)
         sample.plan = before.plan
         sample.resetCount = resets?["availableCount"] as? Int
         if credits?["hasCredits"] as? Bool == true, let balance = credits?["balance"] as? String,
@@ -60,7 +63,8 @@ enum CodexProbe {
     }
 
     // Dedicated stdio process. Only the documented read methods, no thread or model calls.
-    static func read() throws -> Sample {
+    static let plusHome = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex-plus")
+    static func read(plus:Bool = false) throws -> Sample {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser
         let dirs = [".homebrew/bin",".local/bin",".npm-global/bin"].map { home.appendingPathComponent($0).path }
@@ -74,6 +78,19 @@ enum CodexProbe {
         child.currentDirectoryURL = home
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = (dirs + ["/usr/bin","/bin","/usr/sbin","/sbin"]).joined(separator:":")
+        let directory = plus ? plusHome : home.appendingPathComponent(".codex")
+        if plus && !fm.fileExists(atPath:directory.appendingPathComponent("auth.json").path) {
+            throw SubscriptionError.signIn
+        }
+        env["CODEX_HOME"] = directory.path
+        // Match T3's shared session index without sharing the Plus login.
+        let primary = home.appendingPathComponent(".codex")
+        if plus && directory.appendingPathComponent("sessions").resolvingSymlinksInPath().path ==
+            primary.appendingPathComponent("sessions").resolvingSymlinksInPath().path {
+            env["CODEX_SQLITE_HOME"] = primary.path
+        }
+        env.removeValue(forKey:"OPENAI_API_KEY")
+        env.removeValue(forKey:"CODEX_API_KEY")
         child.environment = env
         child.standardInput = input
         child.standardOutput = output
@@ -119,11 +136,11 @@ enum CodexProbe {
             }
             throw SubscriptionError.timeout
         }
-        _ = try request(1,"initialize",["clientInfo":["name":"orbit_quota","title":"Orbit Quota","version":"1.6.17"]])
+        _ = try request(1,"initialize",["clientInfo":["name":"orbit_quota","title":"Orbit Quota","version":"1.6.20"]])
         try send(["method":"initialized"])
         let first = try Identity(request(2,"account/read",["refreshToken":false]))
         let result = try request(3,"account/rateLimits/read")
         let second = try Identity(request(4,"account/read",["refreshToken":false]))
-        return try parse(result,before:first,after:second,date:Date())
+        return try parse(result,before:first,after:second,date:Date(),plus:plus)
     }
 }

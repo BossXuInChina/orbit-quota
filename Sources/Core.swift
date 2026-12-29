@@ -61,16 +61,17 @@ enum OfficialCLI {
 enum Query: CaseIterable {
     case status, usage
     var args: [String] { self == .status ? ["login","--status"] : ["usage","--json"] }
-    func run() throws -> Data {
-        try CLIReader.read(try OfficialCLI.executable(), args:args, status:self == .status, includeErrors:self == .status)
+    func run(home:URL? = nil) throws -> Data {
+        try CLIReader.read(try OfficialCLI.executable(), args:args, status:self == .status, includeErrors:self == .status, home:home)
     }
 }
 enum CLIReader {
-    static func read(_ executable:URL, args:[String], status:Bool, includeErrors:Bool = false) throws -> Data {
+    static func read(_ executable:URL, args:[String], status:Bool, includeErrors:Bool = false, home:URL? = nil) throws -> Data {
         let proc = Process(), pipe = Pipe(), ended = DispatchSemaphore(value: 0)
         proc.executableURL = executable
         proc.arguments = args
-        proc.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
+        proc.currentDirectoryURL = home ?? FileManager.default.homeDirectoryForCurrentUser
+        if let home { proc.environment = ProcessInfo.processInfo.environment.merging(["HOME":home.path]) { _,new in new } }
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = pipe
         proc.standardError = includeErrors ? pipe : FileHandle.nullDevice

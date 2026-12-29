@@ -4,6 +4,7 @@ cd "$(dirname "$0")"
 app="build/Orbit Quota.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" build/Orbit.iconset
 mkdir -p "$app/Contents/Resources/Safari"
+install -m 644 Resources/{cli_versions,collect_usage}.py "$app/Contents/Resources/"
 install -m 644 Resources/Orbit.svg "$app/Contents/Resources/Orbit.svg"
 install -m 755 Resources/Safari/open "$app/Contents/Resources/Safari/open"
 swiftc -enable-bare-slash-regex Sources/Core.swift Sources/Mark.swift Tests/Icon.swift -o build/icon

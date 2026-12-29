@@ -88,6 +88,9 @@ import SwiftUI
         let m = Monitor(preview:true,browser:mock) { _ in
             Sample(email:b,date:Date(),readings:[Reading(group:.antigravity,window:.short,remaining:0.45,reset:nil)])
         }
+        var verified = [String]()
+        m.loginIdentity = { b }
+        m.onVerifiedLogin = { verified.append($0) }
         m.accounts = [a,b]; m.current = a
         try setup("exit 0")
         m.appeared(); m.refresh()
@@ -98,6 +101,7 @@ import SwiftUI
         check(m.phase == .browser && !m.canRefresh && m.current == nil, "exclusive switch and pending identity")
         try capture(m,"waiting")
         try await waitForIdle(m)
+        check(verified == [b], "verified login dispatches once")
         check(actions()==["login"] && m.current==b && m.history[b]?.count==1 && m.history[a]==nil && !m.offerRelogin,"single login plus verified new sample")
         m.switchAccount()
         try await waitForIdle(m)
@@ -133,9 +137,19 @@ import SwiftUI
         check(t.warning?.contains("超时")==true && actions()==["login","login"],"timeout no retry")
         try setup("exit 0")
         let u = Monitor(preview:true,browser:mock) { _ in throw Problem.unknown }
+        u.loginIdentity = { "other@example.org" }
+        u.onVerifiedLogin = { verified.append($0) }
         u.accounts=[a,b]
         u.switchAccount()
         try await waitForIdle(u)
+        check(verified == [b,b,b], "failed and cancelled logins never restart clients")
+        let slow = Monitor(preview:true,browser:mock) { _ in throw Problem.usage }
+        slow.accounts = [a,b]
+        slow.loginIdentity = { b }
+        slow.onVerifiedLogin = { verified.append($0) }
+        slow.switchAccount()
+        try await waitForIdle(slow)
+        check(verified == [b,b,b,b] && slow.warning != nil,"login dispatch independent of quota failure")
         check(u.current == nil && u.history.isEmpty && u.warning == Problem.unknown.rawValue,"unlisted identity not saved")
     }
 }
