@@ -10,3 +10,6 @@ dist/
 *.key
 *.zip
 *.app/
+
+__pycache__/
+*.pyc

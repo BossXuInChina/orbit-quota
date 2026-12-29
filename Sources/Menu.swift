@@ -44,7 +44,10 @@ struct MenuStrip: Equatable {
 extension Monitor {
     func menuSample(_ g:Group) -> Sample? {
         switch g {
-        case .antigravity: return current.flatMap { history[$0]?.first }
+        case .antigravity:
+            guard let email = t3Email ?? current, accounts.contains(email),
+                  !failedProfiles.contains(email), email == current || linked.contains(email) else { return nil }
+            return history[email]?.first
         case .codex: return codexKey.flatMap { history[$0]?.first }
         case .grok: return grokKey.flatMap { history[$0]?.first }
         case .legacy: return nil

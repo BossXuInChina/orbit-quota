@@ -19,6 +19,28 @@ import Foundation
             print("Live sample:", sample.date, sample.readings.map { ($0.group.rawValue,$0.window.rawValue,$0.percent) })
             return
         }
+        for opening in [true,false] {
+            let path = (0...480).map { PanelMotion.travel(phase:CGFloat($0)/480,expanding:opening) }
+            try check(path.first == 0 && path.last == 1 && zip(path,path.dropFirst()).allSatisfy { $0 <= $1 }, "monotone window path, expanding=\(opening)")
+            let seconds=PanelMotion.duration(expanding:opening)
+            let tick=1/(120*seconds)
+            let first=PanelMotion.travel(phase:opening ? tick : 1-tick,expanding:opening)
+            try check((opening ? first : 1-first)*764 >= 0.5, "resize begins within first 120 Hz tick")
+            for usage in [true,false] {
+                let rows=(0...3).map { slot in
+                    (0...480).map { i in
+                        PanelMotion.visibility(phase:CGFloat(i)/480,expanding:opening,usage:usage,slot:slot)
+                    }
+                }
+                try check(rows.allSatisfy { row in
+                    row.first == (usage ? 0 : 1) && row.last == (usage ? 1 : 0)
+                        && zip(row,row.dropFirst()).allSatisfy { usage ? $0 <= $1 : $0 >= $1 }
+                }, "each section reaches both endpoints without reversing")
+                try check(zip(rows,rows.dropFirst()).allSatisfy { pair in
+                    zip(pair.0,pair.1).allSatisfy { $0 + 0.00001 >= $1 }
+                }, "top first on entry, bottom first on exit")
+            }
+        }
         try check(try Probe.identity(Data("Signed in as A@EXAMPLE.ORG (Google OAuth).".utf8)) == "a@example.org", "case normalization")
         do {
             _ = try Probe.identity(Data("Please sign in. abc@example.org".utf8))
@@ -82,6 +104,11 @@ import Foundation
         let limits:[String:Any] = ["rateLimitsByLimitId":["codex":["primary":weekly,"secondary":NSNull()]],"rateLimitResetCredits":["availableCount":1]]
         let codex = try CodexProbe.parse(limits,before:identity,after:identity,date:now)
         try check(codex.value(.codex,.long)?.percent == "89%" && codex.value(.codex,.short) == nil && codex.resetCount == 1,"Codex weekly primary, no inferred 5h")
+        let plusID = try CodexProbe.Identity(["account":["type":"chatgpt","planType":"plus","email":"plus@example.org"]])
+        let plus = try CodexProbe.parse(["rateLimits":["primary":short,"secondary":weekly]],before:plusID,after:plusID,date:now.addingTimeInterval(5),plus:true)
+        try check(plus.displayAccount == "plus@example.org" && plus.email != codex.email,"separate Plus history")
+        do { _ = try CodexProbe.parse(limits,before:identity,after:identity,date:now,plus:true); fatalError() }
+        catch SubscriptionError.wrongPlan { print("PASS wrong Plus login rejected") }
         let both = try CodexProbe.parse(["rateLimits":["primary":short,"secondary":weekly]],before:identity,after:identity,date:now)
         try check(both.value(.codex,.short)?.percent == "0%" && both.value(.codex,.long)?.percent == "89%","Codex duration mapping and empty quota")
         do { _ = try CodexProbe.parse(limits,before:identity,after:secondary,date:now); fatalError() }
@@ -328,7 +355,14 @@ import Foundation
         tint.draw(at:NSPoint(x:10,y:4),from:.zero,operation:.sourceOver,fraction:1)
         demo.unlockFocus()
         try NSBitmapImageRep(data:demo.tiffRepresentation!)!.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"build/check-strip.png"))
-        for (index,page) in ["home","prefs",names[0],"home","home","home","home","home","home",codex.email,liveGrok.email,"home","home"].enumerated() {
+        store.linked = [names[1]]
+        store.t3Email = names[1]
+        try check(store.menuSample(.antigravity)?.email == names[1], "menu tracks independent T3 account")
+        store.failedProfiles = [names[1]]
+        try check(store.menuSample(.antigravity) == nil,"failed refresh cannot present stale T3 quota")
+        store.failedProfiles = []
+        store.t3Email = names[0]
+        for (index,page) in ["home","prefs",names[0],"home","home","home","home","home","home",codex.email,liveGrok.email,"home","home","home","home"].enumerated() {
             if index == 6 { store.group = .codex; try check(store.strip.columns[1].week == "89%" && store.strip.columns[1].short == "—","no 5h substitution") }
             if index == 7 {
                 store.group = .grok
@@ -339,6 +373,11 @@ import Foundation
             if index == 10 { store.group = .grok; store.history[liveGrok.email] = [liveGrok] }
             if index == 11 { store.group = .codex; store.history[codex.email] = [both] }
             if index == 12 { store.group = .grok }
+            if index >= 13 {
+                store.group = .codex
+                store.history[plus.email] = [plus]
+                try check(store.plusSample == plus && store.selectedSample == both,"Plus cannot replace primary in menu")
+            }
             store.page = page
             if index == 4 { store.warning = Problem.timeout.rawValue; store.current = nil; store.group = .antigravity }
             if index == 5 {
@@ -347,15 +386,27 @@ import Foundation
                 store.warning = nil
                 store.group = .antigravity
             }
-            let view = Panel(store:store, snapshot:true).environment(\.colorScheme,[3,8,11,12].contains(index) ? .dark : .light)
+            let view = Panel(store:store, snapshot:true).background { OrbitBackdrop() }.environment(\.colorScheme,[3,8,11,12,14].contains(index) ? .dark : .light)
             let hosting = NSHostingView(rootView:view)
             hosting.frame = NSRect(x:0,y:0,width:386,height:522)
             hosting.layoutSubtreeIfNeeded()
             let bitmap = hosting.bitmapImageRepForCachingDisplay(in:hosting.bounds)!
             hosting.cacheDisplay(in:hosting.bounds,to:bitmap)
             try bitmap.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"build/check-\(index).png"))
+            if [0,2,3].contains(index) {
+                store.busy = true
+                let active = NSHostingView(rootView:Panel(store:store,snapshot:true).background { OrbitBackdrop() }
+                    .environment(\.colorScheme,index == 3 ? .dark : .light))
+                active.frame = hosting.frame
+                active.layoutSubtreeIfNeeded()
+                let frame = active.bitmapImageRepForCachingDisplay(in:active.bounds)!
+                active.cacheDisplay(in:active.bounds,to:frame)
+                try frame.representation(using:.png,properties:[:])!.write(to:URL(fileURLWithPath:"build/refresh-\(index).png"))
+                try check(frame.pixelsWide == bitmap.pixelsWide && frame.pixelsHigh == bitmap.pixelsHigh,"refresh maintains popover size \(index)")
+                store.busy = false
+            }
         }
-        print("PASS thirteen offscreen views")
+        print("PASS fifteen offscreen views")
         // Compare actual rendered divider/tab positions across different page heights.
         func alignment(_ i:Int) throws -> [Int] {
             let b = NSBitmapImageRep(data:try Data(contentsOf:URL(fileURLWithPath:"build/check-\(i).png")))!
